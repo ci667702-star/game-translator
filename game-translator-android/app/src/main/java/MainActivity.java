@@ -11,10 +11,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
-import android.widget.Button;
+import android.view.Gravity;
 import android.widget.LinearLayout;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -27,67 +25,107 @@ public class MainActivity extends Activity {
         return context.getSharedPreferences("settings", MODE_PRIVATE);
     }
 
+    private TextView power, sample;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(pad, pad, pad, pad);
-        text(box, "게임 번역기", 30);
-        text(box, "게임 화면의 글자를 읽어서 한국어 자막으로 띄워줘요.", 16);
+        int side = Ui.dp(this, 20);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setGravity(Gravity.CENTER_VERTICAL);
+        page.setPadding(side, side, side, side);
 
-        text(box, "\n게임 언어", 18);
-        RadioGroup group = new RadioGroup(this);
-        String current = prefs(this).getString("language", "zh-CN");
-        for (int i = 0; i < LANGUAGES.length; i++) {
-            RadioButton radio = new RadioButton(this);
-            radio.setText(LANGUAGES[i][0]);
-            radio.setTextSize(17);
-            radio.setId(i + 1);
-            radio.setChecked(LANGUAGES[i][1].equals(current));
-            group.addView(radio);
-        }
-        group.setOnCheckedChangeListener((g, id) ->
-                prefs(this).edit().putString("language", LANGUAGES[id - 1][1]).apply());
-        box.addView(group);
+        power = Ui.button(this, "", 26, Ui.ACCENT, () -> {
+            if (TranslateService.running) stopService(new Intent(this, TranslateService.class));
+            else begin();
+        });
+        power.setMinHeight(Ui.dp(this, 132));
+        page.addView(power, Ui.row(this, 0));
 
-        button(box, "번역기 켜기", this::begin);
-        button(box, "번역기 끄기", () -> stopService(new Intent(this, TranslateService.class)));
-        button(box, "연습 화면 열기", () -> startActivity(new Intent(this, PracticeActivity.class)));
+        page.addView(languages(), Ui.row(this, 24));
 
-        text(box, "\n쓰는 법", 18);
-        text(box, "1. 번역기를 켜고 게임으로 가요.\n"
-                + "2. 동그란 '번역' 버튼을 길게 눌러 메뉴를 열고, '영역'으로 대사 부분을 드래그해요.\n"
-                + "3. 버튼을 짧게 누르면 한 번 번역해요.\n"
-                + "4. 메뉴에서 '자동'을 켜면 대사가 바뀔 때마다 번역해요.\n\n"
-                + "읽은 글자는 번역을 위해 구글로 전송돼요. 채팅이나 개인정보가 있는 곳은 영역에 넣지 마세요.", 16);
+        LinearLayout size = new LinearLayout(this);
+        size.setGravity(Gravity.CENTER_VERTICAL);
+        TextView smaller = Ui.button(this, "−", 26, Ui.PANEL, () -> resize(-2));
+        smaller.setContentDescription("글자 작게");
+        TextView bigger = Ui.button(this, "+", 26, Ui.PANEL, () -> resize(2));
+        bigger.setContentDescription("글자 크게");
+        sample = Ui.text(this, "글자 크기", 17, Ui.TEXT, false);
+        sample.setGravity(Gravity.CENTER);
+        size.addView(smaller, new LinearLayout.LayoutParams(Ui.dp(this, 72), -2));
+        size.addView(sample, new LinearLayout.LayoutParams(0, Ui.dp(this, 64), 1));
+        size.addView(bigger, new LinearLayout.LayoutParams(Ui.dp(this, 72), -2));
+        page.addView(size, Ui.row(this, 24));
+        resize(0);
+
+        page.addView(Ui.button(this, "연습해보기", 17, Ui.PANEL,
+                () -> startActivity(new Intent(this, PracticeActivity.class))), Ui.row(this, 24));
+        TextView note = Ui.text(this, "읽은 글자는 구글 번역으로 보내요.", 14, Ui.MUTED, false);
+        note.setGravity(Gravity.CENTER);
+        page.addView(note, Ui.row(this, 16));
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
         scroll.setFitsSystemWindows(true);
-        scroll.setBackgroundColor(0xFFFFFFFF);
-        scroll.addView(box);
+        scroll.setBackgroundColor(Ui.BACK);
+        scroll.addView(page);
         setContentView(scroll);
-        getWindow().getDecorView().setSystemUiVisibility(
-                android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                        | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        scroll.setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
     }
 
-    private void text(LinearLayout box, String value, int size) {
-        TextView view = new TextView(this);
-        view.setText(value);
-        view.setTextSize(size);
-        view.setTextColor(0xFF1A2233);
-        view.setLineSpacing(0, 1.25f);
-        box.addView(view);
+    private void resize(int step) {
+        sample.setTextSize(Ui.stepCaptionSize(this, step));
     }
 
-    private void button(LinearLayout box, String label, Runnable action) {
-        Button view = new Button(this);
-        view.setText(label);
-        view.setTextSize(17);
-        view.setOnClickListener(v -> action.run());
-        box.addView(view);
+    @Override
+    protected void onResume() {
+        super.onResume();
+        TranslateService.onChange = this::refresh;
+        refresh();
+    }
+
+    @Override
+    protected void onPause() {
+        TranslateService.onChange = null;
+        super.onPause();
+    }
+
+    private void refresh() {
+        boolean on = TranslateService.running;
+        power.setText(on ? "번역기 끄기" : "번역기 켜기");
+        power.setTextColor(Ui.on(on ? Ui.PANEL : Ui.ACCENT));
+        power.setBackground(Ui.pressable(this, Ui.shape(this, on ? Ui.PANEL : Ui.ACCENT, 12), 12));
+        resize(0);
+    }
+
+    private LinearLayout languages() {
+        LinearLayout bar = new LinearLayout(this);
+        TextView[] views = new TextView[LANGUAGES.length];
+        String current = prefs(this).getString("language", "zh-CN");
+        for (int i = 0; i < views.length; i++) {
+            String value = LANGUAGES[i][1];
+            int at = i;
+            views[i] = Ui.button(this, LANGUAGES[i][0], 16, Ui.PANEL, () -> {
+                prefs(this).edit().putString("language", value).apply();
+                pick(views, at);
+            });
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
+            if (i > 0) p.leftMargin = Ui.dp(this, 8);
+            bar.addView(views[i], p);
+        }
+        for (int i = 0; i < views.length; i++) if (LANGUAGES[i][1].equals(current)) pick(views, i);
+        return bar;
+    }
+
+    private void pick(TextView[] views, int chosen) {
+        for (int i = 0; i < views.length; i++) {
+            views[i].setSelected(i == chosen);
+            views[i].setTextColor(Ui.on(i == chosen ? Ui.ACCENT : Ui.PANEL));
+            views[i].setBackground(Ui.pressable(this,
+                    Ui.shape(this, i == chosen ? Ui.ACCENT : Ui.PANEL, 12), 12));
+        }
     }
 
     private void begin() {

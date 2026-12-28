@@ -11,7 +11,6 @@ import urllib.parse
 import urllib.request
 from ctypes import wintypes
 from pathlib import Path
-from tkinter import ttk
 
 import mss
 import numpy as np
@@ -26,7 +25,14 @@ user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
 user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
 
-HOTKEYS = {1: ("Q", "select"), 2: ("W", "once"), 3: ("E", "auto"), 4: ("X", "quit")}
+HOTKEYS = {
+    1: ("Q", ord("Q"), "select"),
+    2: ("W", ord("W"), "once"),
+    3: ("E", ord("E"), "auto"),
+    4: ("X", ord("X"), "quit"),
+    5: ("-", 0xBD, "smaller"),
+    6: ("=", 0xBB, "bigger"),
+}
 
 
 LANGUAGES = {"중국어 간체": "zh-CN", "중국어 번체": "zh-TW", "영어": "en"}
@@ -74,6 +80,23 @@ def similar(a, b):
     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() > 0.93
 
 
+TITLE = "중국어 게임 번역기"
+FONT = "Malgun Gothic"
+BACK, BUTTON, HOVER = "#ffffff", "#f1f3f5", "#e3e7eb"
+TEXT, MUTED = "#191f28", "#6b7684"
+ACCENT, ACCENT_HOVER = "#2f6fed", "#1f5fdd"
+SIZE_MIN, SIZE_MAX = 10, 40
+
+
+def window_attribute(window, attribute, value):
+    """윈도우 11 창 꾸미기. 지원하지 않는 버전에서는 아무 일도 없다."""
+    hwnd = user32.GetAncestor(window.winfo_id(), 2)
+    number = ctypes.c_int(value)
+    ctypes.windll.dwmapi.DwmSetWindowAttribute(
+        wintypes.HWND(hwnd), attribute, ctypes.byref(number), 4
+    )
+
+
 class App:
     def __init__(self):
         self.root = tk.Tk()
@@ -82,6 +105,8 @@ class App:
         self.auto = threading.Event()
         self.region = None
         self.language = "zh-CN"
+        self.font_size = 15
+        self.hide_job = None
         self.cache = {}
         self.selector = None
         self.load_config()
@@ -95,6 +120,9 @@ class App:
     def load_config(self):
         try:
             data = json.loads(CONFIG.read_text("utf-8"))
+            size = data.get("font_size")
+            if isinstance(size, int) and SIZE_MIN <= size <= SIZE_MAX:
+                self.font_size = size
             region = data.get("region")
             if region and len(region) == 4:
                 self.region = tuple(int(v) for v in region)
@@ -105,37 +133,99 @@ class App:
 
     def save_config(self):
         CONFIG.write_text(
-            json.dumps({"region": self.region, "language": self.language}), "utf-8"
+            json.dumps({
+                "region": self.region,
+                "language": self.language,
+                "font_size": self.font_size,
+            }), "utf-8"
         )
 
     # ---------- 화면 ----------
     def build_panel(self):
-        self.root.title("중국어 게임 번역기")
-        self.root.resizable(False, False)
-        self.root.protocol("WM_DELETE_WINDOW", self.root.destroy)
-        frame = ttk.Frame(self.root, padding=16)
-        frame.pack()
-        rows = [
-            ("번역할 영역 잡기  (Alt+Q)", "select"),
-            ("한 번 번역  (Alt+W)", "once"),
-            ("자동 번역 켜기/끄기  (Alt+E)", "auto"),
-            ("종료  (Alt+X)", "quit"),
-        ]
-        for label, action in rows:
-            ttk.Button(
-                frame, text=label, width=32, command=lambda a=action: self.act(a)
-            ).pack(pady=3, ipady=4)
-        ttk.Label(frame, text="게임 언어").pack(anchor="w", pady=(10, 2))
-        box = ttk.Combobox(frame, values=list(LANGUAGES), state="readonly")
-        box.set(next(k for k, v in LANGUAGES.items() if v == self.language))
-        box.pack(fill="x")
-        box.bind("<<ComboboxSelected>>", lambda _e: self.set_language(LANGUAGES[box.get()]))
+        root = self.root
+        root.title(TITLE)
+        root.configure(bg=BACK)
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
+        root.update_idletasks()
+        px = self.px = lambda v: round(v * root.winfo_fpixels("1i") / 96)
+        body = tk.Frame(root, bg=BACK, padx=px(10), pady=px(10))
+        body.pack()
+        bar = tk.Frame(body, bg=BACK)
+        bar.pack()
+        self.buttons = {}
+        for action, label, key in (
+            ("select", "영역", "Alt+Q"),
+            ("once", "번역", "Alt+W"),
+            ("auto", "자동", "Alt+E"),
+            ("smaller", "글자 −", "Alt+-"),
+            ("bigger", "글자 +", "Alt+="),
+            ("language", "", "언어"),
+            ("quit", "종료", "Alt+X"),
+        ):
+            self.build_button(bar, action, label, key)
         self.status = tk.StringVar(
-            value="준비됨. Alt+W 를 눌러봐" if self.region else "Alt+Q 로 영역부터 잡아줘"
+            value="번역을 누르세요." if self.region else "영역을 누르고 대사 부분을 드래그하세요."
         )
-        ttk.Label(frame, textvariable=self.status, wraplength=320).pack(
-            anchor="w", pady=(12, 0)
+        tk.Label(
+            body, textvariable=self.status, bg=BACK, fg=MUTED, font=(FONT, 10), anchor="w",
+            wraplength=px(620), justify="left",
+        ).pack(fill="x", pady=(px(8), 0))
+        self.refresh_rows()
+
+    def build_button(self, bar, action, label, key):
+        px = self.px
+        box = tk.Frame(bar, bg=BUTTON, cursor="hand2", width=px(86), height=px(64))
+        box.pack(side="left", padx=px(3))
+        box.pack_propagate(False)
+        name = tk.Label(box, text=label, fg=TEXT, font=(FONT, 13, "bold"))
+        name.pack(pady=(px(9), 0))
+        hint = tk.Label(box, text=key, fg=MUTED, font=(FONT, 9))
+        hint.pack()
+        self.buttons[action] = (box, name, hint)
+        for widget in (box, name, hint):
+            widget.bind("<Button-1>", lambda _e: self.act(action))
+            widget.bind("<Enter>", lambda _e: self.paint(action, True))
+            widget.bind("<Leave>", lambda _e: self.paint(action, False))
+
+    def paint(self, action, hover=False):
+        # 지금 눌러야 할 것이나 켜져 있는 것만 색을 준다.
+        hot = (action == "auto" and self.auto.is_set()) or (action == "select" and not self.region)
+        color = (ACCENT_HOVER if hover else ACCENT) if hot else (HOVER if hover else BUTTON)
+        for widget in self.buttons[action]:
+            widget.configure(bg=color)
+        self.buttons[action][1].configure(fg="white" if hot else TEXT)
+        self.buttons[action][2].configure(fg="white" if hot else MUTED)
+
+    def refresh_rows(self):
+        names = {tag: name for name, tag in self.language_names().items()}
+        self.buttons["language"][1].configure(
+            text=names.get(self.language, self.language).replace("중국어 ", "")
         )
+        for action in self.buttons:
+            self.paint(action)
+
+    def next_language(self):
+        tags = list(self.language_names().values())
+        if len(tags) < 2:
+            self.status.set("이 PC에는 읽을 수 있는 언어가 하나뿐이에요.")
+            return
+        self.set_language(tags[(tags.index(self.language) + 1) % len(tags)])
+        self.refresh_rows()
+
+    def resize_caption(self, step):
+        self.font_size = max(SIZE_MIN, min(SIZE_MAX, self.font_size + step))
+        self.caption.configure(font=(FONT, self.font_size, "bold"))
+        self.save_config()
+        self.status.set(f"글자 크기 {self.font_size}")
+        # 바뀐 크기를 바로 보여준다.
+        if self.overlay.state() == "normal":
+            self.show_caption(self.caption.cget("text"))
+        elif self.region:
+            self.show_caption("자막은 이 크기로 보여요")
+
+    def language_names(self):
+        return LANGUAGES
 
     def set_language(self, tag):
         self.language = tag
@@ -149,7 +239,7 @@ class App:
         self.overlay.configure(bg="#111111")
         self.caption = tk.Label(
             self.overlay, bg="#111111", fg="white", justify="left",
-            font=("Malgun Gothic", 15, "bold"), padx=16, pady=10,
+            font=(FONT, self.font_size, "bold"), padx=self.px(14), pady=self.px(8),
         )
         self.caption.pack()
         self.overlay.update_idletasks()
@@ -157,9 +247,16 @@ class App:
         # 클릭은 게임으로 통과시키고, 포커스도 뺏지 않는다.
         style = user32.GetWindowLongW(hwnd, -20)
         user32.SetWindowLongW(hwnd, -20, style | 0x20 | 0x80000 | 0x08000000 | 0x80)
+        window_attribute(self.overlay, 33, 2)  # 둥근 모서리
         # 자막을 캡처에서 제외해서 자기 자막을 다시 번역하지 않게 한다.
         if not os.environ.get("TRANSLATOR_SHOW_IN_CAPTURE"):
             user32.SetWindowDisplayAffinity(hwnd, 0x11)
+
+    def hide_caption(self):
+        if self.hide_job:
+            self.root.after_cancel(self.hide_job)
+            self.hide_job = None
+        self.overlay.withdraw()
 
     def show_caption(self, text):
         if not self.region:
@@ -176,13 +273,20 @@ class App:
         x = max(vx, min(left, vx + vw - w))
         self.overlay.geometry(f"{w}x{h}{x:+d}{y:+d}")
         self.overlay.deiconify()
+        if self.hide_job:
+            self.root.after_cancel(self.hide_job)
+            self.hide_job = None
+        if not self.auto.is_set():
+            # 한 번 번역은 읽을 시간이 지나면 스스로 사라진다.
+            self.hide_job = self.root.after(max(6000, len(text) * 180), self.hide_caption)
         self.overlay.attributes("-topmost", True)
 
     def select_region(self):
         if self.selector:
             return
         self.auto.clear()
-        self.overlay.withdraw()
+        self.refresh_rows()
+        self.hide_caption()
         vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
         vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
         win = self.selector = tk.Toplevel(self.root)
@@ -191,7 +295,11 @@ class App:
         win.attributes("-topmost", True, "-alpha", 0.35)
         canvas = tk.Canvas(win, bg="black", highlightthickness=0, cursor="crosshair")
         canvas.pack(fill="both", expand=True)
-        box = canvas.create_rectangle(0, 0, 0, 0, outline="#ff3355", width=4, fill="white")
+        box = canvas.create_rectangle(0, 0, 0, 0, outline="white", width=4, fill="#8a90a5")
+        guide = canvas.create_text(
+            user32.GetSystemMetrics(0) // 2 - vx, self.px(90) - vy, fill="white",
+            text="대사가 나오는 부분을 드래그하세요  (취소: Esc)", font=(FONT, 20, "bold"),
+        )
         start = [0, 0]
 
         def close():
@@ -200,16 +308,18 @@ class App:
 
         def press(e):
             start[:] = [e.x, e.y]
+            canvas.delete(guide)
 
         def release(e):
             x1, x2 = sorted((start[0], e.x))
             y1, y2 = sorted((start[1], e.y))
             close()
             if x2 - x1 < 20 or y2 - y1 < 12:
-                self.status.set("영역이 너무 작아. Alt+Q 로 다시 잡아줘")
+                self.status.set("영역이 너무 작아요. 다시 잡아주세요.")
                 return
             self.region = (x1 + vx, y1 + vy, x2 - x1, y2 - y1)
             self.save_config()
+            self.refresh_rows()
             self.root.after(150, lambda: self.act("once"))
 
         canvas.bind("<ButtonPress-1>", press)
@@ -224,18 +334,24 @@ class App:
             self.root.destroy()
         elif action == "select":
             self.select_region()
+        elif action == "language":
+            self.next_language()
+        elif action in ("smaller", "bigger"):
+            self.resize_caption(2 if action == "bigger" else -2)
         elif not self.region:
-            self.status.set("Alt+Q 로 영역부터 잡아줘")
+            self.select_region()  # 영역이 없으면 바로 잡게 한다.
         elif action == "once":
-            self.status.set("번역 중...")
+            self.status.set("번역하고 있어요.")
             self.jobs.put("once")
         elif self.auto.is_set():
             self.auto.clear()
-            self.overlay.withdraw()
-            self.status.set("자동 번역 꺼짐")
+            self.refresh_rows()
+            self.hide_caption()
+            self.status.set("자동 번역을 껐어요.")
         else:
             self.auto.set()
-            self.status.set("자동 번역 켜짐")
+            self.refresh_rows()
+            self.status.set("대사가 바뀌면 번역해요.")
 
     def pump(self):
         try:
@@ -247,13 +363,13 @@ class App:
                         return
                 elif kind == "caption":
                     self.show_caption(value)
-                    self.status.set("자동 번역 켜짐" if self.auto.is_set() else "완료")
+                    self.status.set("대사가 바뀌면 번역해요." if self.auto.is_set() else "번역했어요.")
                 elif kind == "auto_caption":
                     if self.auto.is_set():
                         self.show_caption(value)
-                        self.status.set("자동 번역 켜짐")
+                        self.status.set("대사가 바뀌면 번역해요.")
                 elif kind == "hide":
-                    self.overlay.withdraw()
+                    self.hide_caption()
                 elif kind == "status":
                     self.status.set(value)
         except queue.Empty:
@@ -293,7 +409,7 @@ class App:
                         self.events.put(("caption", self.translated(text, language)))
                     else:
                         self.events.put(("hide", None))
-                        self.events.put(("status", "글자를 못 찾았어. 영역을 다시 잡아봐"))
+                        self.events.put(("status", "글자를 못 찾았어요. 영역을 다시 잡아보세요."))
                     continue
                 # 한 글자씩 나오는 대사는 멈출 때까지 기다렸다가 번역한다.
                 settled = text == previous or (text and similar(text, previous)
@@ -317,17 +433,17 @@ class App:
 
     def hotkey_loop(self):
         failed = []
-        for number, (key, _action) in HOTKEYS.items():
-            if not user32.RegisterHotKey(None, number, 0x0001 | 0x4000, ord(key)):
+        for number, (key, code, _action) in HOTKEYS.items():
+            if not user32.RegisterHotKey(None, number, 0x0001 | 0x4000, code):
                 failed.append(f"Alt+{key}")
         if failed:
             self.events.put(
-                ("status", f"{', '.join(failed)} 는 다른 프로그램이 쓰는 중. 버튼으로 눌러줘")
+                ("status", f"{', '.join(failed)} 는 다른 프로그램이 쓰고 있어요. 버튼을 눌러주세요.")
             )
         message = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
             if message.message == 0x0312:
-                self.events.put(("action", HOTKEYS[message.wParam][1]))
+                self.events.put(("action", HOTKEYS[message.wParam][2]))
 
 
 def main():

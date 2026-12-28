@@ -1,5 +1,6 @@
 package com.gametranslator;
 
+import android.animation.ValueAnimator;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -14,7 +15,10 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -29,13 +33,16 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.window.OnBackInvokedDispatcher;
 
 import com.google.android.gms.tasks.Tasks;
 import com.google.mlkit.vision.common.InputImage;
@@ -59,7 +66,10 @@ import java.util.List;
 import java.util.Map;
 
 public class TranslateService extends Service {
-    private static final int INTERVAL = 700;
+    private static final int INTERVAL = 350;
+    private static final int MAX_SIDE = 1600;
+    static boolean running;
+    static Runnable onChange;
     private final Handler main = new Handler(Looper.getMainLooper());
     private HandlerThread frameThread, workThread;
     private Handler frames, work;
@@ -72,8 +82,8 @@ public class TranslateService extends Service {
     private final Object frameLock = new Object();
     private TextRecognizer recognizer;
 
-    private TextView bubble, caption;
-    private LinearLayout menu;
+    private TextView face, caption;
+    private LinearLayout bubble, menu;
     private View selector;
     private WindowManager.LayoutParams bubbleParams, captionParams;
     private float density;
@@ -83,7 +93,8 @@ public class TranslateService extends Service {
 
     // 아래는 작업 스레드에서만 쓴다.
     private final Map<String, String> cache = new HashMap<>();
-    private Bitmap lastCrop;
+    private Bitmap lastCrop, lastFrame;
+    private int moving;
     private String lastText = "", previous = "", shown = "", lastLanguage = "";
 
     @Override
@@ -127,8 +138,14 @@ public class TranslateService extends Service {
         buildCaption();
         buildBubble();
         loadRegion();
-        toast("짧게 누르면 번역, 길게 누르면 메뉴");
+        setRunning(true);
+        toast("게임에서 번역 버튼을 누르세요");
         return START_NOT_STICKY;
+    }
+
+    private static void setRunning(boolean value) {
+        running = value;
+        if (onChange != null) onChange.run();
     }
 
     private void startAsForeground() {
@@ -190,6 +207,9 @@ public class TranslateService extends Service {
             display.setSurface(reader.getSurface());
             old.close();
         }
+        boolean right = bubbleParams.x + bubbleParams.width / 2 > oldWidth / 2;
+        bubbleParams.x = right ? width - bubbleParams.width - dp(8) : dp(8);
+        bubbleParams.y = bubbleParams.y * height / oldHeight;
         clampBubble();
         loadRegion();
     }
@@ -222,22 +242,33 @@ public class TranslateService extends Service {
     }
 
     // ---------- 인식과 번역 (작업 스레드) ----------
-    private String read(Rect area, String language) throws Exception {
+    private Bitmap grab(Rect area) {
         Bitmap image = crop(area);
         if (image == null) throw new IllegalStateException("화면을 아직 못 받았어요");
+        return image;
+    }
+
+    private String read(Bitmap image, String language) throws Exception {
         if (lastCrop != null && language.equals(lastLanguage) && lastCrop.sameAs(image)) return lastText;
         // 너무 작은 이미지는 인식기가 받지 않으므로 키운다.
         int shorter = Math.min(image.getWidth(), image.getHeight());
-        Bitmap input = shorter >= 64 ? image : Bitmap.createScaledBitmap(image,
-                image.getWidth() * 64 / shorter, image.getHeight() * 64 / shorter, true);
+        int longer = Math.max(image.getWidth(), image.getHeight());
+        // 너무 크면 느려지므로 줄인다.
+        float scale = Math.max(64f / shorter, Math.min(1, (float) MAX_SIDE / longer));
+        Bitmap input = scale == 1 || shorter >= 64 && longer <= MAX_SIDE ? image
+                : Bitmap.createScaledBitmap(image, Math.round(image.getWidth() * scale),
+                        Math.round(image.getHeight() * scale), true);
         Text result = Tasks.await(recognizer.process(InputImage.fromBitmap(input, 0)));
         List<Text.TextBlock> blocks = new ArrayList<>(result.getTextBlocks());
         blocks.sort((a, b) -> a.getBoundingBox().top - b.getBoundingBox().top);
         StringBuilder text = new StringBuilder();
         for (Text.TextBlock block : blocks) {
             for (Text.Line line : block.getLines()) {
+                // 대사창 테두리를 세로줄 글자로 읽는 일이 있어 양 끝에서 떼어낸다.
+                String part = line.getText().replaceAll("^[|｜\\s]+|[|｜\\s]+$", "");
+                if (part.isEmpty()) continue;
                 if (text.length() > 0 && !language.startsWith("zh")) text.append(' ');
-                text.append(line.getText().trim());
+                text.append(part);
             }
         }
         lastCrop = image;
@@ -288,11 +319,11 @@ public class TranslateService extends Service {
             openSelector();
             return;
         }
-        bubble.setText("...");
+        setBusy(true);
         String language = prefs.getString("language", "zh-CN");
         work.post(() -> {
             try {
-                String text = read(area, language);
+                String text = read(grab(area), language);
                 if (text.isEmpty()) {
                     post(() -> {
                         hideCaption();
@@ -300,12 +331,16 @@ public class TranslateService extends Service {
                     });
                 } else {
                     String korean = translate(text, language);
-                    post(() -> showCaption(korean, area));
+                    post(() -> {
+                        showCaption(korean, area);
+                        // 한 번 번역은 읽을 시간이 지나면 스스로 사라진다.
+                        if (!auto) main.postDelayed(hide, Math.max(6000, korean.length() * 180L));
+                    });
                 }
             } catch (Exception error) {
                 post(() -> toast("오류: " + error.getMessage()));
             }
-            post(this::labelBubble);
+            post(() -> setBusy(false));
         });
     }
 
@@ -317,9 +352,18 @@ public class TranslateService extends Service {
             int wait = INTERVAL;
             String language = prefs.getString("language", "zh-CN");
             try {
-                String text = read(area, language);
-                // 한 글자씩 나오는 대사는 멈출 때까지 기다렸다가 번역한다.
-                if (text.equals(previous) && !text.equals(shown)) {
+                Bitmap image = grab(area);
+                boolean still = lastFrame != null && lastFrame.sameAs(image);
+                lastFrame = image;
+                moving = still ? 0 : moving + 1;
+                // 한 글자씩 나오는 대사는 화면이 멈춘 뒤에 읽는다.
+                // 배경이 계속 움직이면 멈추지 않으므로, 몇 번 뒤부터는 같은 글자가 두 번 읽히는지로 판단한다.
+                if (!still && moving < 6) {
+                    work.postDelayed(this, wait);
+                    return;
+                }
+                String text = read(image, language);
+                if ((still || text.equals(previous)) && !text.equals(shown)) {
                     if (text.isEmpty()) {
                         post(TranslateService.this::hideCaption);
                     } else {
@@ -343,7 +387,11 @@ public class TranslateService extends Service {
         auto = on;
         work.removeCallbacks(loop);
         if (on) {
-            work.post(() -> previous = shown = "");
+            work.post(() -> {
+                previous = shown = "";
+                lastFrame = null;
+                moving = 0;
+            });
             work.post(loop);
         } else {
             hideCaption();
@@ -379,23 +427,21 @@ public class TranslateService extends Service {
         return Math.round(value * density);
     }
 
-    private GradientDrawable shape(int color, float radius) {
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(dp(radius));
-        return drawable;
-    }
-
     private volatile Rect bubbleRect = new Rect();
 
     private void buildBubble() {
-        int size = dp(54);
-        bubble = new TextView(this);
-        bubble.setTextColor(Color.WHITE);
-        bubble.setTextSize(14);
-        bubble.setGravity(Gravity.CENTER);
-        bubble.setContentDescription("번역 버튼");
-        bubbleParams = params(size, size, 0);
+        int size = dp(56), more = dp(40);
+        bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.VERTICAL);
+        face = Ui.text(this, "", 15, Ui.TEXT, true);
+        face.setGravity(Gravity.CENTER);
+        face.setContentDescription("번역 버튼");
+        bubble.addView(face, new LinearLayout.LayoutParams(size, size));
+        TextView dots = Ui.text(this, "메뉴", 13, Ui.TEXT, false);
+        dots.setGravity(Gravity.CENTER);
+        dots.setContentDescription("메뉴 버튼");
+        bubble.addView(dots, new LinearLayout.LayoutParams(size, more));
+        bubbleParams = params(size, size + more, 0);
         bubbleParams.x = width - size - dp(8);
         bubbleParams.y = height / 3;
         labelBubble();
@@ -417,6 +463,7 @@ public class TranslateService extends Service {
                         fromX = bubbleParams.x;
                         fromY = bubbleParams.y;
                         moved = held = false;
+                        wake();
                         main.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
                         break;
                     case MotionEvent.ACTION_MOVE:
@@ -434,9 +481,15 @@ public class TranslateService extends Service {
                         break;
                     case MotionEvent.ACTION_UP:
                         main.removeCallbacks(hold);
+                        wake();
+                        if (moved) snap();
                         if (!moved && !held) {
-                            closeMenu();
-                            once();
+                            if (e.getY() > face.getHeight()) {
+                                toggleMenu();
+                            } else {
+                                closeMenu();
+                                once();
+                            }
                         }
                         break;
                     case MotionEvent.ACTION_CANCEL:
@@ -458,11 +511,44 @@ public class TranslateService extends Service {
                 bubbleParams.x + bubbleParams.width, bubbleParams.y + bubbleParams.height);
     }
 
+    private final Runnable fade = () -> bubble.animate().alpha(0.5f).setDuration(400);
+
+    /** 만지면 또렷해지고, 안 쓰면 게임을 덜 가리게 흐려진다. */
+    private void wake() {
+        main.removeCallbacks(fade);
+        bubble.animate().cancel();
+        bubble.setAlpha(1);
+        main.postDelayed(fade, 3500);
+    }
+
+    private void snap() {
+        int target = bubbleParams.x + bubbleParams.width / 2 > width / 2
+                ? width - bubbleParams.width - dp(8) : dp(8);
+        ValueAnimator slide = ValueAnimator.ofInt(bubbleParams.x, target);
+        slide.setDuration(180);
+        slide.addUpdateListener(a -> {
+            if (closed) return;
+            bubbleParams.x = (int) a.getAnimatedValue();
+            clampBubble();
+        });
+        slide.start();
+    }
+
     private void labelBubble() {
-        bubble.setText(auto ? "자동" : "번역");
-        GradientDrawable circle = shape(auto ? 0xE6C8323A : 0xE623304A, 27);
-        circle.setStroke(dp(2), 0xCCFFFFFF);
-        bubble.setBackground(circle);
+        face.setText(auto ? "자동" : "번역");
+        face.setBackground(Ui.shape(this, auto ? Ui.ACCENT : Ui.BACK, 12));
+        face.setTextColor(Ui.on(auto ? Ui.ACCENT : Ui.BACK));
+        GradientDrawable back = Ui.shape(this, Ui.BACK, 12);
+        back.setStroke(dp(1), Ui.LINE);
+        bubble.setBackground(back);
+        wake();
+    }
+
+    private void setBusy(boolean busy) {
+        labelBubble();
+        if (!busy) return;
+        face.setText("읽는 중");
+        main.removeCallbacks(fade);
     }
 
     private void toggleMenu() {
@@ -471,33 +557,64 @@ public class TranslateService extends Service {
             return;
         }
         menu = new LinearLayout(this);
-        menu.setBackground(shape(0xF223304A, 14));
-        menuItem("영역", this::openSelector);
-        menuItem(auto ? "자동 끄기" : "자동 켜기", () -> {
+        menu.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable card = Ui.shape(this, Ui.BACK, 16);
+        card.setStroke(dp(1), Ui.LINE);
+        menu.setBackground(card);
+        menu.setPadding(dp(6), dp(6), dp(6), dp(6));
+        menuItem(auto ? "자동 번역 끄기" : "자동 번역 켜기", () -> {
             if (region == null) openSelector();
             else setAuto(!auto);
         });
-        menuItem("종료", this::stopSelf);
-        menu.measure(0, 0);
+        menuItem(region == null ? "영역 잡기" : "영역 다시 잡기", this::openSelector);
+        LinearLayout size = new LinearLayout(this);
+        size.setGravity(Gravity.CENTER_VERTICAL);
+        size.addView(sizeButton("−", "글자 작게", -2), new LinearLayout.LayoutParams(dp(52), -2));
+        TextView title = Ui.text(this, "글자 크기", 15, Ui.TEXT, false);
+        title.setGravity(Gravity.CENTER);
+        size.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        size.addView(sizeButton("+", "글자 크게", 2), new LinearLayout.LayoutParams(dp(52), -2));
+        menu.addView(size, new LinearLayout.LayoutParams(-1, -2));
+        menuItem("번역기 끄기", this::stopSelf);
+        menu.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_OUTSIDE) closeMenu();
+            return false;
+        });
+        menu.measure(View.MeasureSpec.makeMeasureSpec(dp(204), View.MeasureSpec.EXACTLY), 0);
         WindowManager.LayoutParams p = params(menu.getMeasuredWidth(), menu.getMeasuredHeight(),
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH);
-        p.x = Math.max(0, Math.min(bubbleParams.x, width - p.width));
-        p.y = bubbleParams.y + bubbleParams.height + dp(6);
-        if (p.y + p.height > height) p.y = bubbleParams.y - p.height - dp(6);
+        boolean right = bubbleParams.x + bubbleParams.width / 2 > width / 2;
+        p.x = right ? bubbleParams.x - p.width - dp(8) : bubbleParams.x + bubbleParams.width + dp(8);
+        p.y = Math.max(dp(8), Math.min(bubbleParams.y + (bubbleParams.height - p.height) / 2,
+                height - p.height - dp(8)));
         windows.addView(menu, p);
     }
 
+    private TextView sizeButton(String label, String description, int step) {
+        TextView button = Ui.button(this, label, 22, Ui.PANEL, () -> {
+            Ui.stepCaptionSize(this, step);
+            // 바뀐 크기를 바로 보여준다.
+            boolean showing = caption.getVisibility() == View.VISIBLE;
+            Rect area = region != null ? region : new Rect(0, height / 2, width, height / 2 + dp(60));
+            showCaption(showing ? caption.getText().toString() : "자막은 이 크기로 보여요", area);
+            if (!auto || !showing) main.postDelayed(hide, showing ? 6000 : 2500);
+        });
+        button.setMinHeight(dp(48));
+        button.setContentDescription(description);
+        return button;
+    }
+
     private void menuItem(String label, Runnable action) {
-        TextView item = new TextView(this);
-        item.setText(label);
-        item.setTextColor(Color.WHITE);
-        item.setTextSize(16);
-        item.setPadding(dp(16), dp(14), dp(16), dp(14));
+        TextView item = Ui.text(this, label, 16, Ui.TEXT, false);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setMinHeight(dp(48));
+        item.setPadding(dp(16), 0, dp(20), 0);
+        item.setBackground(Ui.pressable(this, Ui.shape(this, 0, 11), 11));
         item.setOnClickListener(v -> {
             closeMenu();
             action.run();
         });
-        menu.addView(item);
+        menu.addView(item, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void closeMenu() {
@@ -508,9 +625,9 @@ public class TranslateService extends Service {
     private void buildCaption() {
         caption = new TextView(this);
         caption.setTextColor(Color.WHITE);
-        caption.setTextSize(17);
+        caption.setLineSpacing(0, 1.2f);
         caption.setPadding(dp(14), dp(10), dp(14), dp(10));
-        caption.setBackground(shape(0xFF111111, 8));
+        caption.setBackground(Ui.shape(this, 0xFF111111, 8));
         caption.setVisibility(View.GONE);
         captionParams = params(1, 1, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
         // 안드로이드 12부터 불투명도가 0.8을 넘으면 터치가 게임으로 통과되지 않는다.
@@ -519,6 +636,8 @@ public class TranslateService extends Service {
     }
 
     private void showCaption(String text, Rect area) {
+        main.removeCallbacks(hide);
+        caption.setTextSize(Ui.captionSize(this));
         caption.setText(text);
         int most = Math.min(width, Math.max(area.width(), dp(280)));
         caption.measure(View.MeasureSpec.makeMeasureSpec(most, View.MeasureSpec.AT_MOST),
@@ -533,7 +652,10 @@ public class TranslateService extends Service {
         caption.setVisibility(View.VISIBLE);
     }
 
+    private final Runnable hide = this::hideCaption;
+
     private void hideCaption() {
+        main.removeCallbacks(hide);
         caption.setVisibility(View.GONE);
     }
 
@@ -556,7 +678,10 @@ public class TranslateService extends Service {
         Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
         border.setStyle(Paint.Style.STROKE);
         border.setStrokeWidth(dp(3));
-        border.setColor(0xFFFF3355);
+        border.setColor(Color.WHITE);
+        Paint clear = new Paint();
+        clear.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+        Rect before = region;
         Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
         label.setColor(Color.WHITE);
         label.setTextSize(dp(18));
@@ -566,15 +691,38 @@ public class TranslateService extends Service {
             boolean dragging;
 
             @Override
+            public boolean dispatchKeyEvent(KeyEvent e) {
+                if (e.getKeyCode() != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e);
+                if (e.getAction() == KeyEvent.ACTION_UP) closeSelector();
+                return true;
+            }
+
+            @Override
+            protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                if (Build.VERSION.SDK_INT >= 33 && findOnBackInvokedDispatcher() != null) {
+                    findOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                            OnBackInvokedDispatcher.PRIORITY_DEFAULT, TranslateService.this::closeSelector);
+                }
+            }
+
+            @Override
             protected void onDraw(Canvas canvas) {
-                canvas.drawColor(0x88000000);
-                if (dragging) {
-                    int[] at = new int[2];
-                    getLocationOnScreen(at);
-                    canvas.drawRect(Math.min(x1, x2) - at[0], Math.min(y1, y2) - at[1],
-                            Math.max(x1, x2) - at[0], Math.max(y1, y2) - at[1], border);
-                } else {
-                    canvas.drawText("대사가 나오는 부분을 드래그하세요", getWidth() / 2f, dp(90), label);
+                canvas.drawColor(0xA6000000);
+                int[] at = new int[2];
+                getLocationOnScreen(at);
+                RectF hole = dragging
+                        ? new RectF(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2))
+                        : before == null ? null : new RectF(before);
+                if (hole != null) {
+                    hole.offset(-at[0], -at[1]);
+                    canvas.drawRoundRect(hole, dp(6), dp(6), clear);
+                    border.setAlpha(dragging ? 255 : 110);
+                    canvas.drawRoundRect(hole, dp(6), dp(6), border);
+                }
+                if (!dragging) {
+                    float y = before != null && before.top < dp(150) ? getHeight() - dp(80) : dp(90);
+                    canvas.drawText("대사가 나오는 부분을 드래그하세요", getWidth() / 2f, y, label);
                 }
             }
 
@@ -602,9 +750,20 @@ public class TranslateService extends Service {
                 WindowManager.LayoutParams.MATCH_PARENT, 0);
         // 선택하는 동안에는 포커스를 가져와 뒤로 가기가 게임으로 넘어가지 않게 한다.
         p.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
-        selector.setSystemUiVisibility(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        // 게임이 시스템 바를 숨겼을 때만 똑같이 숨긴다. 바가 바뀌면 게임 화면이 밀려 영역이 어긋난다.
+        WindowInsets insets = bubble.getRootWindowInsets();
+        if (Build.VERSION.SDK_INT < 30 || insets == null
+                || !insets.isVisible(WindowInsets.Type.navigationBars())) {
+            selector.setSystemUiVisibility(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
         windows.addView(selector, p);
+        if (Build.VERSION.SDK_INT >= 29) {
+            View view = selector;
+            // 화면 끝에서 시작한 드래그가 뒤로 가기로 먹히지 않게 한다. (안드로이드가 아래쪽 200dp까지만 허용)
+            view.post(() -> view.setSystemGestureExclusionRects(java.util.Collections.singletonList(
+                    new Rect(0, Math.max(0, view.getHeight() - dp(200)), view.getWidth(), view.getHeight()))));
+        }
     }
 
     private void finishSelect(Rect picked) {
@@ -638,6 +797,8 @@ public class TranslateService extends Service {
     @Override
     public void onDestroy() {
         closed = true;
+        setRunning(false);
+        main.removeCallbacksAndMessages(null);
         auto = false;
         if (projection != null) {
             closeSelector();
