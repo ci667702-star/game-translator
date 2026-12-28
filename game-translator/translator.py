@@ -8,6 +8,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import urllib.error
 import urllib.parse
 import urllib.request
 from ctypes import wintypes
@@ -70,11 +71,73 @@ def ocr(image, tag):
     async def run():
         return await engine.recognize_async(bitmap)
 
-    lines = [line.text.strip() for line in asyncio.run(run()).lines]
-    joiner = "" if tag.lower().startswith(("ja", "zh")) else " "
-    if not joiner:
-        lines = [line.replace(" ", "") for line in lines]
-    return joiner.join(line for line in lines if line)
+    cjk = tag.lower().startswith(("ja", "zh"))
+    lines = []
+    for line in asyncio.run(run()).lines:
+        boxes = [word.bounding_rect for word in line.words]
+        lines.append((
+            line.text.replace(" ", "") if cjk else line.text.strip(),
+            min(b.x for b in boxes), min(b.y for b in boxes),
+            max(b.x + b.width for b in boxes), max(b.y + b.height for b in boxes),
+        ))
+    return join_lines(lines, image.width, cjk)
+
+
+def join_lines(lines, width, cjk):
+    """화면 폭 때문에 꺾인 줄은 잇고, 선택지처럼 따로인 줄은 줄바꿈으로 나눈다.
+
+    lines는 (글자, 왼쪽, 위, 오른쪽, 아래) 목록이고 width는 읽은 이미지의 폭이다.
+    """
+    rows = []
+    for line in sorted((x for x in lines if x[0]), key=lambda x: x[2] + x[4]):
+        middle = (line[2] + line[4]) / 2
+        if rows and rows[-1][0][2] < middle < rows[-1][0][4]:
+            rows[-1].append(line)
+        else:
+            rows.append([line])
+    if not rows:
+        return ""
+    glue = "" if cjk else " "
+    # 같은 높이에서 가까이 붙은 조각은 한 줄로 합친다.
+    for i, row in enumerate(rows):
+        row.sort(key=lambda x: x[1])
+        merged = [row[0]]
+        for part in row[1:]:
+            last = merged[-1]
+            if part[1] - last[3] < 1.5 * (last[4] - last[2]):
+                merged[-1] = (last[0] + glue + part[0], last[1], min(last[2], part[2]),
+                              max(last[3], part[3]), max(last[4], part[4]))
+            else:
+                merged.append(part)
+        rows[i] = merged
+    flat = [x for row in rows for x in row]
+    limit = max(x[3] for x in flat)
+    # 줄이 모두 영역의 절반도 못 채우거나, 영어 줄이 전부 대문자로 시작하면 목록으로 본다.
+    listed = limit - min(x[1] for x in flat) < width * 0.5 or (
+        not cjk and len(flat) >= 3 and all(x[0][0].isupper() for x in flat)
+    )
+    text = "\n".join(x[0] for x in rows[0])
+    for above, row in zip(rows, rows[1:]):
+        last, line = above[-1], row[0]
+        letter = (line[3] - line[1]) / len(line[0])
+        # 다음 줄 첫 단어가 들어갈 자리가 남았는데도 꺾였으면 일부러 나눈 줄이다.
+        need = letter * (2.5 if cjk else len(line[0].split()[0]) + 2)
+        split = (
+            listed or len(above) > 1 or len(row) > 1 or limit - last[3] > need
+            or line[2] - last[4] > 1.1 * max(last[4] - last[2], line[4] - line[2])
+        )
+        text += ("\n" if split else glue) + "\n".join(x[0] for x in row)
+    return text
+
+
+def explain(error):
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code == 429:
+            return "번역 요청이 많아 잠시 막혔어요. 조금 뒤에 다시 해보세요."
+        return f"번역 서버가 요청을 받지 않아요. (응답 {error.code})"
+    if isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return "번역 서버에 연결하지 못했어요. 인터넷을 확인해주세요."
+    return f"오류: {error}"
 
 
 def translate(text, tag):
@@ -283,7 +346,7 @@ class App:
             self.hide_job = None
         self.overlay.withdraw()
 
-    def show_caption(self, text):
+    def show_caption(self, text, brief=False):
         if not self.region:
             return
         left, top, width, height = self.region
@@ -301,8 +364,8 @@ class App:
         if self.hide_job:
             self.root.after_cancel(self.hide_job)
             self.hide_job = None
-        if not self.auto.is_set():
-            # 한 번 번역은 읽을 시간이 지나면 스스로 사라진다.
+        if brief or not self.auto.is_set():
+            # 안내와 한 번 번역은 읽을 시간이 지나면 스스로 사라진다.
             self.hide_job = self.root.after(max(6000, len(text) * 180), self.hide_caption)
         self.overlay.attributes("-topmost", True)
 
@@ -397,6 +460,9 @@ class App:
                     self.hide_caption()
                 elif kind == "status":
                     self.status.set(value)
+                elif kind == "notice":  # 창이 게임에 가려져 있어도 보이게 자막으로도 알린다.
+                    self.status.set(value)
+                    self.show_caption(value, brief=True)
         except queue.Empty:
             pass
         self.root.after(50, self.pump)
@@ -410,7 +476,7 @@ class App:
         return self.cache[key]
 
     def work_loop(self):
-        previous, shown = "", ""
+        previous, shown, failure = "", "", ""
         while True:
             try:
                 self.jobs.get(timeout=AUTO_INTERVAL)
@@ -418,7 +484,7 @@ class App:
             except queue.Empty:
                 once = False
             if not once and not self.auto.is_set():
-                previous = shown = ""
+                previous = shown = failure = ""
                 continue
             region, language = self.region, self.language
             try:
@@ -426,28 +492,36 @@ class App:
                 if once:
                     if text:
                         self.events.put(("caption", self.translated(text, language)))
+                        shown, failure = "".join(text.split()), ""
                     else:
-                        self.events.put(("hide", None))
-                        self.events.put(("status", "글자를 못 찾았어요. 영역을 다시 잡아보세요."))
+                        self.events.put(("notice", "글자를 못 찾았어요. 영역을 다시 잡아보세요."))
+                        shown = ""
                     continue
                 # 한 글자씩 나오는 대사는 멈출 때까지 기다렸다가 번역한다.
-                settled = text == previous or (text and similar(text, previous)
-                                              and len(text) == len(previous))
-                previous = text
+                # 줄 나눔은 읽을 때마다 조금 달라질 수 있어 빼고 비교한다.
+                plain = "".join(text.split())
+                settled = plain == previous or (plain and similar(plain, previous)
+                                              and len(plain) == len(previous))
+                previous = plain
                 if not settled:
                     continue
                 if not text:
+                    if shown:  # 이미 숨겼으면 안내 문구까지 지우지 않는다.
+                        self.events.put(("hide", None))
                     shown = ""
-                    self.events.put(("hide", None))
                 # 중국어·일본어는 한 글자만 달라도 뜻이 바뀌므로 정확히 비교한다.
-                elif text != shown and (
+                elif plain != shown and (
                     language.lower().startswith(("zh", "ja"))
-                    or not (similar(text, shown) and len(text) == len(shown))
+                    or not (similar(plain, shown) and len(plain) == len(shown))
                 ):
                     self.events.put(("auto_caption", self.translated(text, language)))
-                    shown = text
+                    shown, failure = plain, ""
             except Exception as error:  # 네트워크가 끊겨도 프로그램은 살아 있어야 한다.
-                self.events.put(("status", f"오류: {error}"))
+                message = explain(error)
+                if once or message != failure:  # 자동 번역 중에는 같은 오류를 한 번만 알린다.
+                    self.events.put(("notice", message))
+                    failure = message
+                    shown = ""  # 안내가 자막을 덮었으므로 다음에 다시 띄운다.
                 time.sleep(2)
 
     def hotkey_loop(self):

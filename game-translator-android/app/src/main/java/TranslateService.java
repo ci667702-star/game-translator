@@ -54,6 +54,7 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
 import org.json.JSONArray;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -86,6 +87,7 @@ public class TranslateService extends Service {
     private LinearLayout bubble, menu;
     private View selector;
     private WindowManager.LayoutParams bubbleParams, captionParams;
+    private Rect captionLines = new Rect();
     private float density;
     private int width, height;
     private volatile Rect region;
@@ -95,7 +97,10 @@ public class TranslateService extends Service {
     private final Map<String, String> cache = new HashMap<>();
     private Bitmap lastCrop, lastFrame;
     private int moving;
-    private String lastText = "", previous = "", shown = "", lastLanguage = "";
+    private String lastText = "", previous = "", shown = "", lastLanguage = "", lastError = "";
+    private float lastTop, lastBottom;
+    private Rect coveredBy;
+    private String covered;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -231,12 +236,13 @@ public class TranslateService extends Service {
             strip.copyPixelsFromBuffer(rows);
             Bitmap out = Bitmap.createBitmap(strip, r.left, 0, r.width(), r.height())
                     .copy(Bitmap.Config.ARGB_8888, true);
-            // 영역 위에 떠 있는 번역 버튼은 읽지 않게 가린다.
-            Rect button = bubbleRect;
+            // 영역 위에 떠 있는 번역 버튼과 자막은 읽지 않게 가린다.
             Paint paint = new Paint();
             paint.setColor(Color.BLACK);
-            new Canvas(out).drawRect(button.left - r.left, button.top - r.top,
-                    button.right - r.left, button.bottom - r.top, paint);
+            Canvas canvas = new Canvas(out);
+            canvas.translate(-r.left, -r.top);
+            canvas.drawRect(bubbleRect, paint);
+            canvas.drawRect(captionRect, paint);
             return out;
         }
     }
@@ -259,21 +265,24 @@ public class TranslateService extends Service {
                 : Bitmap.createScaledBitmap(image, Math.round(image.getWidth() * scale),
                         Math.round(image.getHeight() * scale), true);
         Text result = Tasks.await(recognizer.process(InputImage.fromBitmap(input, 0)));
-        List<Text.TextBlock> blocks = new ArrayList<>(result.getTextBlocks());
-        blocks.sort((a, b) -> a.getBoundingBox().top - b.getBoundingBox().top);
-        StringBuilder text = new StringBuilder();
-        for (Text.TextBlock block : blocks) {
+        List<Lines.Line> lines = new ArrayList<>();
+        int top = input.getHeight(), bottom = 0;
+        for (Text.TextBlock block : result.getTextBlocks()) {
             for (Text.Line line : block.getLines()) {
                 // 대사창 테두리를 세로줄 글자로 읽는 일이 있어 양 끝에서 떼어낸다.
                 String part = line.getText().replaceAll("^[|｜\\s]+|[|｜\\s]+$", "");
-                if (part.isEmpty()) continue;
-                if (text.length() > 0 && !language.startsWith("zh")) text.append(' ');
-                text.append(part);
+                Rect box = line.getBoundingBox();
+                if (part.isEmpty() || box == null) continue;
+                lines.add(new Lines.Line(part, box.left, box.top, box.right, box.bottom));
+                top = Math.min(top, box.top);
+                bottom = Math.max(bottom, box.bottom);
             }
         }
         lastCrop = image;
         lastLanguage = language;
-        lastText = text.toString();
+        lastText = Lines.join(lines, input.getWidth(), language.startsWith("zh"));
+        lastTop = (float) top / input.getHeight();
+        lastBottom = (float) bottom / input.getHeight();
         return lastText;
     }
 
@@ -293,7 +302,9 @@ public class TranslateService extends Service {
                 out.write(("q=" + URLEncoder.encode(text, "UTF-8")).getBytes("UTF-8"));
             }
             if (http.getResponseCode() != 200) {
-                throw new IllegalStateException("번역 서버 응답 " + http.getResponseCode());
+                throw new IllegalStateException(http.getResponseCode() == 429
+                        ? "번역 요청이 많아 잠시 막혔어요. 조금 뒤에 다시 해보세요"
+                        : "번역 서버가 요청을 받지 않아요 (응답 " + http.getResponseCode() + ")");
             }
             ByteArrayOutputStream body = new ByteArrayOutputStream();
             try (InputStream in = http.getInputStream()) {
@@ -313,6 +324,17 @@ public class TranslateService extends Service {
         }
     }
 
+    private static String explain(Exception error) {
+        if (error instanceof IOException) return "번역 서버에 연결하지 못했어요. 인터넷을 확인해주세요";
+        return error instanceof IllegalStateException ? error.getMessage() : "오류: " + error.getMessage();
+    }
+
+    /** 방금 읽은 글자가 화면에서 차지하는 자리. */
+    private Rect textRect(Rect area) {
+        return new Rect(area.left, area.top + (int) (lastTop * area.height()),
+                area.right, area.top + (int) Math.ceil(lastBottom * area.height()));
+    }
+
     private void once() {
         Rect area = region;
         if (area == null) {
@@ -321,7 +343,10 @@ public class TranslateService extends Service {
         }
         setBusy(true);
         String language = prefs.getString("language", "zh-CN");
-        work.post(() -> {
+        // 자막이 대사를 덮고 있으면 걷어내고, 화면에서 사라질 때까지 잠깐 기다린다.
+        boolean overlap = Rect.intersects(captionRect, area);
+        if (overlap) hideCaption();
+        work.postDelayed(() -> {
             try {
                 String text = read(grab(area), language);
                 if (text.isEmpty()) {
@@ -330,18 +355,19 @@ public class TranslateService extends Service {
                         toast("글자를 못 찾았어요. 영역을 다시 잡아봐요");
                     });
                 } else {
+                    Rect lines = textRect(area);
                     String korean = translate(text, language);
                     post(() -> {
-                        showCaption(korean, area);
+                        showCaption(korean, area, lines);
                         // 한 번 번역은 읽을 시간이 지나면 스스로 사라진다.
                         if (!auto) main.postDelayed(hide, Math.max(6000, korean.length() * 180L));
                     });
                 }
             } catch (Exception error) {
-                post(() -> toast("오류: " + error.getMessage()));
+                post(() -> toast(explain(error)));
             }
             post(() -> setBusy(false));
-        });
+        }, overlap ? 300 : 0);
     }
 
     private final Runnable loop = new Runnable() {
@@ -352,6 +378,7 @@ public class TranslateService extends Service {
             int wait = INTERVAL;
             String language = prefs.getString("language", "zh-CN");
             try {
+                Rect cover = captionRect;
                 Bitmap image = grab(area);
                 boolean still = lastFrame != null && lastFrame.sameAs(image);
                 lastFrame = image;
@@ -363,20 +390,44 @@ public class TranslateService extends Service {
                     return;
                 }
                 String text = read(image, language);
-                if ((still || text.equals(previous)) && !text.equals(shown)) {
+                boolean settled = still || text.equals(previous);
+                if (cover != captionRect) {  // 읽는 사이에 자막이 바뀌었으면 이번 결과는 버린다.
+                    work.postDelayed(this, wait);
+                    return;
+                }
+                if (Rect.intersects(cover, area)) {
+                    // 자막이 대사 일부를 덮었다. 안 덮인 글자가 바뀌면 자막을 걷고 처음부터 다시 읽는다.
+                    if (settled && cover != coveredBy) {
+                        coveredBy = cover;
+                        covered = text;
+                    } else if (settled && !text.equals(covered)) {
+                        shown = "";
+                        post(TranslateService.this::hideCaption);
+                    }
+                } else if (settled && !text.equals(shown)) {
                     if (text.isEmpty()) {
                         post(TranslateService.this::hideCaption);
                     } else {
+                        Rect lines = textRect(area);
                         String korean = translate(text, language);
+                        lastError = "";
                         post(() -> {
-                            if (auto && area == region) showCaption(korean, area);
+                            if (!auto || area != region) return;
+                            showCaption(korean, area, lines);
+                            // 대사를 덮을 수밖에 없으면 읽을 시간만 주고 비켜준다.
+                            if (Rect.intersects(captionRect, lines)) {
+                                main.postDelayed(hide, Math.max(6000, korean.length() * 180L));
+                            }
                         });
                     }
                     shown = text;
                 }
                 previous = text;
             } catch (Exception error) {
-                post(() -> toast("오류: " + error.getMessage()));
+                String message = explain(error);
+                // 같은 오류는 다시 번역에 성공할 때까지 한 번만 알린다.
+                if (!message.equals(lastError)) post(() -> toast(message));
+                lastError = message;
                 wait = 4000;
             }
             work.postDelayed(this, wait);
@@ -388,11 +439,13 @@ public class TranslateService extends Service {
         work.removeCallbacks(loop);
         if (on) {
             work.post(() -> {
-                previous = shown = "";
+                previous = shown = lastError = "";
                 lastFrame = null;
                 moving = 0;
+                // 돌고 있던 반복이 스스로 다시 예약했을 수 있으므로 지우고 하나만 돌린다.
+                work.removeCallbacks(loop);
+                loop.run();
             });
-            work.post(loop);
         } else {
             hideCaption();
         }
@@ -427,7 +480,7 @@ public class TranslateService extends Service {
         return Math.round(value * density);
     }
 
-    private volatile Rect bubbleRect = new Rect();
+    private volatile Rect bubbleRect = new Rect(), captionRect = new Rect();
 
     private void buildBubble() {
         int size = dp(56), more = dp(40);
@@ -596,7 +649,8 @@ public class TranslateService extends Service {
             // 바뀐 크기를 바로 보여준다.
             boolean showing = caption.getVisibility() == View.VISIBLE;
             Rect area = region != null ? region : new Rect(0, height / 2, width, height / 2 + dp(60));
-            showCaption(showing ? caption.getText().toString() : "자막은 이 크기로 보여요", area);
+            showCaption(showing ? caption.getText().toString() : "자막은 이 크기로 보여요", area,
+                    showing ? captionLines : area);
             if (!auto || !showing) main.postDelayed(hide, showing ? 6000 : 2500);
         });
         button.setMinHeight(dp(48));
@@ -635,8 +689,10 @@ public class TranslateService extends Service {
         windows.addView(caption, captionParams);
     }
 
-    private void showCaption(String text, Rect area) {
+    /** 영역 밖에 띄우고, 자리가 없으면 영역 안에서 글자(lines)를 피해 띄운다. */
+    private void showCaption(String text, Rect area, Rect lines) {
         main.removeCallbacks(hide);
+        captionLines = lines;
         caption.setTextSize(Ui.captionSize(this));
         caption.setText(text);
         int most = Math.min(width, Math.max(area.width(), dp(280)));
@@ -645,9 +701,13 @@ public class TranslateService extends Service {
         captionParams.width = caption.getMeasuredWidth();
         captionParams.height = caption.getMeasuredHeight();
         captionParams.x = Math.max(0, Math.min(area.left, width - captionParams.width));
-        int above = area.top - captionParams.height - dp(6);
-        captionParams.y = above >= 0 ? above
-                : Math.min(area.bottom + dp(6), height - captionParams.height);
+        int room = captionParams.height + dp(6);
+        if (area.top >= room) captionParams.y = area.top - room;
+        else if (area.bottom + room <= height) captionParams.y = area.bottom + dp(6);
+        else if (lines.top >= room) captionParams.y = lines.top - room;
+        else captionParams.y = Math.max(0, Math.min(lines.bottom + dp(6), height - captionParams.height));
+        captionRect = new Rect(captionParams.x, captionParams.y,
+                captionParams.x + captionParams.width, captionParams.y + captionParams.height);
         windows.updateViewLayout(caption, captionParams);
         caption.setVisibility(View.VISIBLE);
     }
@@ -657,6 +717,7 @@ public class TranslateService extends Service {
     private void hideCaption() {
         main.removeCallbacks(hide);
         caption.setVisibility(View.GONE);
+        captionRect = new Rect();
     }
 
     // ---------- 영역 ----------
